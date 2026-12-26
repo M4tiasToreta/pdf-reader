@@ -3,7 +3,10 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { TextLayer, type PDFDocumentProxy, type RenderTask } from "pdfjs-dist";
 import { api, type Book, type OpenBook, type Theme } from "./api.ts";
 import { loadPdf } from "./pdf.ts";
-import { findMatches, fold, pageText, parsePage, sectionEnds, spread, type Folded, type Match, type PageText, type TextItem } from "./text.ts";
+import {
+  findMatches, fold, joinWords, locateWord, pageText, parsePage, sectionEnds, spread, wordsIn,
+  type Folded, type Match, type PageText, type TextItem, type Word,
+} from "./text.ts";
 import { h, toast } from "./ui.ts";
 
 /** How long a page must stay in view, with the window focused, to count as read. */
@@ -12,8 +15,17 @@ const ZOOMS = [0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4];
 const MAX_CANVAS_PIXELS = 32_000_000;
 
 interface Rendered { canvas: HTMLCanvasElement; task: RenderTask | null; done: Promise<void> }
-interface IndexedPage extends PageText { folded: Folded }
+interface IndexedPage extends PageText { folded: Folded; words: Word[] }
 interface Hit { page: number; match: Match; index: number }
+/** A right-button drag in progress: from the word it began on to the one under the pointer. */
+interface Stroke {
+  page: number;
+  el: HTMLElement;
+  boxes: { word: number; x1: number; y1: number; x2: number; y2: number }[];
+  from: number;
+  to: number;
+  erase: boolean;
+}
 interface Place { page: number; scroll: number }
 type Panel = "contents" | "search" | "notes";
 
@@ -39,6 +51,10 @@ export class Reader {
   #texts = new Map<number, Promise<IndexedPage>>();
   #drawing = 0;
   #layers = new Map<number, HTMLElement[]>();
+  /** Text of the pages on screen, once their text layer is ready. */
+  #shown = new Map<number, IndexedPage>();
+  #underlines = new Map<number, Word[]>();
+  #stroke: Stroke | null = null;
 
   #dwell = 0;
   #autoMark = true;
@@ -104,6 +120,9 @@ export class Reader {
     this.#read = new Set(data.pagesRead);
     this.#bookmarks = new Set(data.bookmarks);
     this.#notes = new Map(data.notes.map((n) => [n.page, n.body]));
+    for (const { page, start, end, word } of data.underlines) {
+      this.#underlines.set(page, [...(this.#underlines.get(page) ?? []), { start, end, word }]);
+    }
 
     const tab = (id: Panel, name: string) =>
       (this.#tabs[id] = h("button", { role: "tab", onClick: () => this.#showPanel(id) }, name));
@@ -296,6 +315,9 @@ export class Reader {
       }));
       if (drawing !== this.#drawing) return;
 
+      this.#stroke = null;
+      this.#layers = new Map();
+      this.#shown = new Map();
       this.#sheet.replaceChildren(...sheets.map((s) => s.el));
       const at = target && sheets[numbers.indexOf(target.page)];
       if (at) {
@@ -306,10 +328,15 @@ export class Reader {
       }
       this.#savePosition();
 
-      await Promise.all(sheets.map((s) => s.extras()));
+      const [texts] = await Promise.all([
+        Promise.all(numbers.map((n) => this.#text(n).catch(() => null))),
+        ...sheets.map((s) => s.extras()),
+      ]);
       if (drawing !== this.#drawing) return;
       this.#layers = layers;
+      numbers.forEach((n, i) => { const text = texts[i]; if (text) this.#shown.set(n, text); });
       this.#highlight();
+      this.#paintUnderlines();
       void this.#prepareNext(key);
     } catch (e: any) {
       if (drawing !== this.#drawing || this.#closed || e?.name === "RenderingCancelledException") return;
@@ -464,7 +491,7 @@ export class Reader {
       ...(pages.length ? pages.map((p) => h("button", { className: "entry", onClick: () => this.#goTo(p, { jump: true }) },
         h("strong", {}, `${this.#bookmarks.has(p) ? "Bookmark, page" : "Page"} ${this.#label(p)}`),
         this.#notes.has(p) && h("span", {}, this.#notes.get(p)!)))
-        : [h("p", { className: "muted" }, "Press B to bookmark a page, or write a note above.")]));
+        : [h("p", { className: "muted" }, "Press B to bookmark a page, or write a note above. To underline, drag across words with the right mouse button; do it again to erase.")]));
   }
 
   // --- Contents ---
@@ -541,7 +568,7 @@ export class Reader {
     if (!text) {
       text = this.#doc.getPage(page).then((p) => p.getTextContent()).then((content) => {
         const indexed = pageText(content.items.filter((i) => "str" in i) as TextItem[]);
-        return { ...indexed, folded: fold(indexed.text) };
+        return { ...indexed, folded: fold(indexed.text), words: wordsIn(indexed.text) };
       });
       text.catch(() => this.#texts.delete(page));
       this.#texts.set(page, text);
@@ -602,22 +629,13 @@ export class Reader {
     const layers = this.#layers;
     const all: Range[] = [];
     const now: Range[] = [];
-    for (const [page, divs] of layers) {
+    for (const page of layers.keys()) {
       const hits = this.#hits.filter((x) => x.page === page);
       if (!hits.length) continue;
       const { starts } = await this.#text(page);
+      if (layers !== this.#layers) return;
       for (const hit of hits) {
-        for (let i = 0; i < starts.length && starts[i] < hit.match.end; i++) {
-          const node = divs[i]?.firstChild;
-          const length = node?.textContent?.length ?? 0;
-          const from = Math.max(0, hit.match.start - starts[i]);
-          const to = Math.min(length, hit.match.end - starts[i]);
-          if (!node || from >= to) continue;
-          const range = new Range();
-          range.setStart(node, from);
-          range.setEnd(node, to);
-          (hit === this.#current ? now : all).push(range);
-        }
+        (hit === this.#current ? now : all).push(...this.#ranges(page, starts, hit.match));
       }
     }
     if (layers !== this.#layers || this.#closed) return;
@@ -628,6 +646,106 @@ export class Reader {
       const stage = this.#stage.getBoundingClientRect();
       if (spot.top < stage.top || spot.bottom > stage.bottom) this.#stage.scrollTop += spot.top - stage.top - stage.height / 3;
     }
+  }
+
+  /** The pieces of the text layer that cover part of a page's text. */
+  #ranges(page: number, starts: number[], part: Match): Range[] {
+    const divs = this.#layers.get(page) ?? [];
+    const ranges: Range[] = [];
+    for (let i = 0; i < starts.length && starts[i] < part.end; i++) {
+      const node = divs[i]?.firstChild;
+      const length = node?.textContent?.length ?? 0;
+      const from = Math.max(0, part.start - starts[i]);
+      const to = Math.min(length, part.end - starts[i]);
+      if (!node || from >= to) continue;
+      const range = new Range();
+      range.setStart(node, from);
+      range.setEnd(node, to);
+      ranges.push(range);
+    }
+    return ranges;
+  }
+
+  // --- Underlining, with the right mouse button ---
+
+  /** Draws the saved underlines, and the drag in progress as it would end up. */
+  #paintUnderlines() {
+    const ranges: Range[] = [];
+    for (const [page, { text, starts, words }] of this.#shown) {
+      const on = new Set<Word>();
+      for (const saved of this.#underlines.get(page) ?? []) {
+        const word = locateWord(saved, words);
+        if (word) on.add(word);
+      }
+      if (this.#stroke?.page === page) {
+        for (const word of this.#strokeWords(words)) if (this.#stroke.erase) on.delete(word); else on.add(word);
+      }
+      for (const run of joinWords(words.filter((w) => on.has(w)), text)) ranges.push(...this.#ranges(page, starts, run));
+    }
+    CSS.highlights.set("underline", new Highlight(...ranges));
+  }
+
+  #strokeWords(words: Word[]) {
+    const { from, to } = this.#stroke!;
+    return words.slice(Math.min(from, to), Math.max(from, to) + 1);
+  }
+
+  /** The word nearest the pointer. Being on the right line matters more than being close along it. */
+  #nearest({ el, boxes }: Pick<Stroke, "el" | "boxes">, e: PointerEvent) {
+    const origin = el.getBoundingClientRect();
+    const x = e.clientX - origin.left;
+    const y = e.clientY - origin.top;
+    let best = { word: -1, distance: Infinity };
+    for (const b of boxes) {
+      const distance = Math.max(b.x1 - x, 0, x - b.x2) + 4 * Math.max(b.y1 - y, 0, y - b.y2);
+      if (distance < best.distance) best = { word: b.word, distance };
+    }
+    return best;
+  }
+
+  #startStroke(e: PointerEvent) {
+    const el = (e.target as HTMLElement).closest<HTMLElement>(".page");
+    const page = Number(el?.dataset.page);
+    const shown = this.#shown.get(page);
+    if (!el || !shown) return;
+    if (!shown.words.length) { toast("This page has no text to underline. It is probably a scan."); return; }
+    const origin = el.getBoundingClientRect();
+    const boxes = shown.words.flatMap((w, word) => this.#ranges(page, shown.starts, w).map((r) => {
+      const b = r.getBoundingClientRect();
+      return { word, x1: b.left - origin.left, y1: b.top - origin.top, x2: b.right - origin.left, y2: b.bottom - origin.top };
+    }));
+    const { word, distance } = this.#nearest({ el, boxes }, e);
+    if (distance > 12) return;
+    // Starting on an underlined word erases; starting anywhere else underlines.
+    const erase = (this.#underlines.get(page) ?? []).some((u) => locateWord(u, shown.words) === shown.words[word]);
+    this.#stroke = { page, el, boxes, from: word, to: word, erase };
+    this.#stage.setPointerCapture(e.pointerId);
+    this.#paintUnderlines();
+  }
+
+  #endStroke() {
+    const stroke = this.#stroke;
+    const shown = stroke && this.#shown.get(stroke.page);
+    if (!shown) return;
+    const chosen = new Set(this.#strokeWords(shown.words));
+    const saved = this.#underlines.get(stroke.page) ?? [];
+    const touched = saved.filter((u) => { const w = locateWord(u, shown.words); return w && chosen.has(w); });
+    if (stroke.erase) {
+      this.#underlines.set(stroke.page, saved.filter((u) => !touched.includes(u)));
+      void api.setUnderlines(this.#book.id, stroke.page, touched, false);
+    } else {
+      for (const u of touched) chosen.delete(locateWord(u, shown.words)!);
+      this.#underlines.set(stroke.page, [...saved, ...chosen]);
+      void api.setUnderlines(this.#book.id, stroke.page, [...chosen], true);
+    }
+    this.#stroke = null;
+    this.#paintUnderlines();
+  }
+
+  #cancelStroke() {
+    if (!this.#stroke) return;
+    this.#stroke = null;
+    this.#paintUnderlines();
   }
 
   // --- View settings ---
@@ -685,6 +803,21 @@ export class Reader {
     this.#stage.addEventListener("scroll", () => {
       clearTimeout(this.#scrollTimer);
       this.#scrollTimer = window.setTimeout(() => this.#savePosition(), 300);
+    }, { signal });
+
+    this.#stage.addEventListener("pointerdown", (e) => { if (e.button === 2) this.#startStroke(e); }, { signal });
+    this.#stage.addEventListener("pointermove", (e) => {
+      if (!this.#stroke) return;
+      const { word } = this.#nearest(this.#stroke, e);
+      if (word !== this.#stroke.to) { this.#stroke.to = word; this.#paintUnderlines(); }
+    }, { signal });
+    // With another button also held, letting go of the right one arrives as a move.
+    for (const type of ["pointerup", "pointermove"] as const) {
+      this.#stage.addEventListener(type, (e) => { if (this.#stroke && !(e.buttons & 2)) this.#endStroke(); }, { signal });
+    }
+    this.#stage.addEventListener("pointercancel", () => this.#cancelStroke(), { signal });
+    this.el.addEventListener("contextmenu", (e) => {
+      if (!(e.target as HTMLElement).matches("input, textarea")) e.preventDefault();
     }, { signal });
 
     // Scrolling past the edge of a page turns it, once per gesture.
@@ -745,6 +878,7 @@ export class Reader {
     if (e.ctrlKey && e.key === "-") return done(() => this.#stepZoom(-1));
     if (e.ctrlKey && e.key === "0") return done(() => this.#setZoom("fit-page"));
     if (e.key === "Escape") {
+      if (this.#stroke) return done(() => this.#cancelStroke());
       if ((e.target as HTMLElement).matches("input, textarea, select")) return done(() => this.#stage.focus());
       if (this.#fullscreen) return done(() => void this.#setFullscreen(false));
       return;

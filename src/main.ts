@@ -1,3 +1,4 @@
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, saved } from "./api.ts";
@@ -8,6 +9,7 @@ import { choice, h, modal, toast } from "./ui.ts";
 const app = document.getElementById("app")!;
 const library = new LibraryView((id) => void openBook(id));
 let reader: Reader | null = null;
+let openId: number | null = null;
 let busy = false;
 
 function setTitle(title: string) {
@@ -19,6 +21,7 @@ async function showLibrary() {
     await reader.close();
     await saved();
     reader = null;
+    openId = null;
   }
   setTitle("PDF Reader");
   await library.refresh();
@@ -53,6 +56,7 @@ async function openBook(id: number) {
     if (!(await fileReady(id))) return;
     const data = await api.open(id);
     reader = await Reader.open(data, () => void showLibrary());
+    openId = id;
     app.replaceChildren(reader.el);
     setTitle(data.book.title);
     await reader.start();
@@ -78,4 +82,15 @@ void getCurrentWindow().onCloseRequested(async () => {
   }
 });
 
-void showLibrary();
+/** From the desktop widget. */
+async function openFromOutside(id: number) {
+  if (busy || document.querySelector("dialog[open]") || (reader && openId === id)) return;
+  if (reader) await showLibrary();
+  await openBook(id);
+}
+void listen<number>("open-book", ({ payload }) => void openFromOutside(payload));
+
+void showLibrary().then(async () => {
+  const id = await api.startupBook();
+  if (id !== null) await openFromOutside(id);
+});

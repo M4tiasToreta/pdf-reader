@@ -1,6 +1,8 @@
 mod db;
+mod startup;
+mod widget;
 
-use db::{Book, Db, OpenBook, Position, Result};
+use db::{Book, Db, OpenBook, Position, Result, Word};
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
@@ -9,7 +11,7 @@ use std::{
 };
 use tauri::{
     ipc::{InvokeBody, Request, Response},
-    Manager, State,
+    Emitter, Manager, State,
 };
 
 /// The database, or why it couldn't be opened: every command then reports that.
@@ -131,13 +133,36 @@ fn set_bookmark(lib: State<Library>, id: i64, page: i64, on: bool) -> Result<()>
 }
 
 #[tauri::command(async)]
+fn set_underlines(lib: State<Library>, id: i64, page: i64, words: Vec<Word>, on: bool) -> Result<()> {
+    lib.db()?.set_underlines(id, page, &words, on)
+}
+
+#[tauri::command(async)]
 fn save_note(lib: State<Library>, id: i64, page: i64, body: String) -> Result<()> {
     lib.db()?.save_note(id, page, &body)
 }
 
 #[tauri::command(async)]
+fn set_widget_books(lib: State<Library>, ids: Vec<i64>) -> Result<()> {
+    lib.db()?.set_widget_books(&ids)
+}
+
+#[tauri::command(async)]
 fn remove_book(lib: State<Library>, id: i64) -> Result<()> {
     lib.db()?.remove(id)
+}
+
+/// The book asked for with `--open` when the app was started.
+struct StartupBook(Mutex<Option<i64>>);
+
+#[tauri::command]
+fn startup_book(book: State<StartupBook>) -> Option<i64> {
+    book.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+fn requested_book(args: &[String]) -> Option<i64> {
+    let at = args.iter().position(|a| a == "--open")?;
+    args.get(at + 1)?.parse().ok()
 }
 
 /// %LOCALAPPDATA%\PdfReader, or PDF_READER_DATA_DIR if set (used for testing).
@@ -148,11 +173,41 @@ fn data_dir(app: &tauri::App) -> std::result::Result<PathBuf, Box<dyn std::error
     })
 }
 
+/// True while developing or testing, which must never touch the real app.
+fn is_dev() -> bool {
+    cfg!(debug_assertions) || std::env::var_os("PDF_READER_DATA_DIR").is_some()
+}
+
 pub fn run() {
+    let args: Vec<String> = std::env::args().collect();
+    let is_widget = args.iter().any(|a| a == "--widget");
+
+    let mut context = tauri::generate_context!();
+    let config = context.config_mut();
+    // The identifier decides what counts as "already running". The widget and
+    // the reader run side by side, and testing must not reach the real app.
+    if is_widget {
+        config.identifier.push_str(".widget");
+        config.app.windows.clear();
+    }
+    if is_dev() {
+        config.identifier.push_str(".dev");
+    }
+
     tauri::Builder::default()
+        // Must come first: a second start hands over its request and exits.
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+                if let Some(id) = requested_book(&args) {
+                    let _ = window.emit("open-book", id);
+                }
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .setup(|app| {
+        .setup(move |app| {
             let dir = data_dir(app)?;
             std::fs::create_dir_all(&dir)?;
             let file = dir.join("library.db");
@@ -163,20 +218,42 @@ pub fn run() {
                     file.display()
                 )
             });
-            if let Ok(db) = &db {
+            if let (Ok(db), false) = (&db, is_widget) {
                 // Taken on start, when the database has just been checked.
                 if let Err(e) = db.backup(&dir.join("library.backup.db")) {
                     eprintln!("backup failed: {e}");
                 }
             }
             app.manage(Library(db.map(Mutex::new)));
+            app.manage(StartupBook(Mutex::new(requested_book(&args))));
+            let position = widget::PositionFile(dir.join("widget.json"));
+            if is_widget {
+                widget::create(app, &position)?;
+            }
+            app.manage(position);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             list_books, import_book, relocate_book, accept_changed_file, check_file, open_book, read_range,
             save_position, set_page_count, set_details, set_kind, set_cover, get_cover,
-            mark_read, set_bookmark, save_note, remove_book
+            mark_read, set_bookmark, set_underlines, save_note, remove_book, startup_book,
+            set_widget_books, startup::get_startup, startup::set_startup,
+            widget::fit_widget, widget::save_widget_position, widget::show_widget, widget::open_in_reader
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("the app failed to start");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::requested_book;
+
+    #[test]
+    fn reads_the_requested_book() {
+        let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(requested_book(&args(&["app.exe", "--open", "7"])), Some(7));
+        assert_eq!(requested_book(&args(&["app.exe", "--open"])), None);
+        assert_eq!(requested_book(&args(&["app.exe", "--open", "x"])), None);
+        assert_eq!(requested_book(&args(&["app.exe"])), None);
+    }
 }

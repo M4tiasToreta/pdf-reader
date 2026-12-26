@@ -59,6 +59,56 @@ export function findMatches(page: Folded, query: string): Match[] {
   return found;
 }
 
+/** Never 100 until every page is read, nor 0 once one is. */
+export function percentRead(read: number, count: number): number {
+  if (!count || !read) return 0;
+  return read >= count ? 100 : Math.min(99, Math.max(1, Math.round((read / count) * 100)));
+}
+
+interface Progress { readCount: number; pageCount: number; lastOpenedAt: number | null; inWidget: boolean }
+
+/**
+ * The books on the desktop widget: at most three, furthest along first. They
+ * come from the ones picked for it or, if none were, from those being read.
+ */
+export function widgetBooks<T extends Progress>(books: T[]): T[] {
+  const share = (b: T) => (b.pageCount ? b.readCount / b.pageCount : 0);
+  const picked = books.filter((b) => b.inWidget);
+  const from = picked.length ? picked : books.filter((b) => b.lastOpenedAt && share(b) < 1);
+  return from.toSorted((a, b) => share(b) - share(a) || (b.lastOpenedAt ?? 0) - (a.lastOpenedAt ?? 0)).slice(0, 3);
+}
+
+/** A word on a page: its position in the page's text, and the word itself. */
+export interface Word extends Match { word: string }
+
+/** Everything between spaces counts as a word, punctuation included. */
+export function wordsIn(text: string): Word[] {
+  return [...text.matchAll(/\S+/g)].map((m) => ({ start: m.index, end: m.index + m[0].length, word: m[0] }));
+}
+
+/**
+ * Where a saved word is now. Normally exactly where it was; if a PDF.js update
+ * reads the page slightly differently, the nearest identical word.
+ */
+export function locateWord(saved: Word, words: Word[]): Word | null {
+  let best: Word | null = null;
+  for (const w of words) {
+    if (w.word === saved.word && (!best || Math.abs(w.start - saved.start) < Math.abs(best.start - saved.start))) best = w;
+  }
+  return best;
+}
+
+/** Joins neighbouring words, so the line under a phrase has no gaps. Expects them in order. */
+export function joinWords(words: Match[], text: string): Match[] {
+  const runs: Match[] = [];
+  for (const { start, end } of words) {
+    const last = runs.at(-1);
+    if (last && !text.slice(last.end, start).trim()) last.end = end;
+    else runs.push({ start, end });
+  }
+  return runs;
+}
+
 /** The pages shown together. In two-page view the cover stands alone, as in a printed book. */
 export function spread(page: number, twoPage: boolean, count: number): number[] {
   const p = Math.min(Math.max(1, page), Math.max(1, count));

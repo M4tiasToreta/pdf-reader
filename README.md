@@ -14,9 +14,13 @@
 - **Recognises books by content.** Rename or move a PDF, point the app to it or add it again, and your progress is still there.
 - **Stays on your PC.** Reading data lives in one local SQLite file, and the app never modifies your PDFs.
 
+### On your desktop
+
+**Desktop widget**, in the library, puts a small card on your desktop with up to three books: the ones you're furthest along in, or the ones you pick. Click a book to continue it. The card keeps working while the reader is closed, stays visible with <kbd>Win</kbd>+<kbd>D</kbd>, remembers where you drag it, and can open with Windows.
+
 ### For academic books
 
-Bookmarks, a note for each page, and a two-page view. The table of contents shows how much of each chapter you've read and where your bookmarks are. Page numbers follow the ones printed in the book when the PDF includes them, and after following a reference you can jump straight back.
+Underlining, bookmarks, a note for each page, and a two-page view. The table of contents shows how much of each chapter you've read and where your bookmarks are. Page numbers follow the ones printed in the book when the PDF includes them, and after following a reference you can jump straight back.
 
 ![Reading a textbook with its table of contents](docs/academic.png)
 
@@ -59,6 +63,7 @@ The app is then at `src-tauri/target/release/pdf-reader.exe`. The first build ta
 | <kbd>Space</kbd>, <kbd>Shift</kbd>+<kbd>Space</kbd> | Scroll, then turn the page |
 | <kbd>Ctrl</kbd>+<kbd>F</kbd>, then <kbd>Enter</kbd> or <kbd>Shift</kbd>+<kbd>Enter</kbd> | Search, next or previous match |
 | <kbd>Alt</kbd>+<kbd>←</kbd>, <kbd>Alt</kbd>+<kbd>→</kbd> | Back or forward after a jump |
+| Right mouse button | Click a word or drag across several to underline; do it again to erase |
 | <kbd>B</kbd> | Bookmark the page |
 | <kbd>M</kbd> | Mark as read or unread |
 | <kbd>Ctrl</kbd>+<kbd>+</kbd> / <kbd>-</kbd> / <kbd>0</kbd> | Zoom in, zoom out, fit page |

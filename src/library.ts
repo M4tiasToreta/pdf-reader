@@ -1,6 +1,7 @@
 import { open as pickFiles } from "@tauri-apps/plugin-dialog";
 import { api, type Book, type Kind } from "./api.ts";
 import { describeBook } from "./pdf.ts";
+import { percentRead } from "./text.ts";
 import { choice, h, modal, toast } from "./ui.ts";
 
 const PDF_FILTER = [{ name: "PDF", extensions: ["pdf"] }];
@@ -23,11 +24,7 @@ function cover(book: Book): HTMLElement {
   return el;
 }
 
-const percent = (b: Book) => {
-  if (!b.pageCount || !b.readCount) return 0;
-  // Never show 100% until every page is read, nor 0% once one is.
-  return b.readCount >= b.pageCount ? 100 : Math.min(99, Math.max(1, Math.round((b.readCount / b.pageCount) * 100)));
-};
+const percent = (b: Book) => percentRead(b.readCount, b.pageCount);
 
 function progress(book: Book): HTMLElement {
   return h("div", { className: "progress" }, h("i", { style: `width:${percent(book)}%` }));
@@ -61,8 +58,39 @@ export class LibraryView {
           type: "search", placeholder: "Filter by title or author", "aria-label": "Filter books",
           onInput: (e: Event) => { this.#filter = (e.target as HTMLInputElement).value.toLowerCase(); this.#draw(); },
         }),
+        h("button", { title: "Show the books you're reading on your desktop", onClick: () => this.#widgetOptions() }, "Desktop widget"),
         h("button", { className: "primary", onClick: () => this.add() }, "Add PDFs")),
       this.#shelf);
+  }
+
+  /** Which books the desktop widget shows, and what opens with Windows. */
+  async #widgetOptions() {
+    try {
+      const startup = await api.startup();
+      const tick = (checked: boolean, label: string) => {
+        const box = h("input", { type: "checkbox", checked });
+        return { box, el: h("label", { className: "tick" }, box, h("span", {}, label)) };
+      };
+      const books = this.#books.map((b) => ({ id: b.id, ...tick(b.inWidget, `${b.title} (${percent(b)}%)`) }));
+      const widget = tick(startup.widget, "Open the widget when Windows starts");
+      const reader = tick(startup.reader, "Open the library when Windows starts");
+      const answer = await modal("Desktop widget",
+        [h("p", {}, "The widget shows up to three books. Tick the ones you want, or none to see the three you're furthest along in."),
+         h("div", { className: "ticks" }, ...books.map((b) => b.el)),
+         h("p", { className: "muted" }, "If you tick more than three, the three furthest along are shown."),
+         widget.el, reader.el],
+        [choice("Save and show widget", "show", "primary"), choice("Save", "save"), choice("Cancel", "")]);
+      if (!answer) return;
+      await api.setWidgetBooks(books.filter((b) => b.box.checked).map((b) => b.id));
+      await api.setStartup({ widget: widget.box.checked, reader: reader.box.checked });
+      if (answer === "show") {
+        await api.showWidget();
+        toast("The widget is on your desktop, behind your open windows.");
+      }
+      await this.refresh();
+    } catch (e) {
+      toast(String(e), true);
+    }
   }
 
   async refresh() {

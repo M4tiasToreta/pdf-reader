@@ -16,6 +16,7 @@ fn text(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+/// Version 1. Never edit this: later versions are added as migrations below.
 const SCHEMA: &str = "
 BEGIN;
 CREATE TABLE books (
@@ -59,6 +60,33 @@ PRAGMA user_version = 1;
 COMMIT;
 ";
 
+/// Version 2 adds underlined words, as character positions in the page's text.
+/// The word itself is kept too, so it can be found again if positions shift.
+const ADD_UNDERLINES: &str = "
+BEGIN;
+CREATE TABLE underlines (
+    book_id    INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    page       INTEGER NOT NULL,
+    start_char INTEGER NOT NULL,
+    end_char   INTEGER NOT NULL,
+    word       TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (book_id, page, start_char)
+) WITHOUT ROWID;
+PRAGMA user_version = 2;
+COMMIT;
+";
+
+/// Version 3 lets books be picked for the desktop widget.
+const ADD_WIDGET_CHOICE: &str = "
+BEGIN;
+ALTER TABLE books ADD COLUMN in_widget INTEGER NOT NULL DEFAULT 0;
+PRAGMA user_version = 3;
+COMMIT;
+";
+
+const MIGRATIONS: [&str; 3] = [SCHEMA, ADD_UNDERLINES, ADD_WIDGET_CHOICE];
+
 #[derive(Serialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Book {
@@ -77,12 +105,27 @@ pub struct Book {
     pub last_opened_at: Option<i64>,
     pub read_count: i64,
     pub has_cover: bool,
+    pub in_widget: bool,
 }
 
 #[derive(Serialize, Debug)]
 pub struct Note {
     pub page: i64,
     pub body: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
+pub struct Word {
+    pub start: i64,
+    pub end: i64,
+    pub word: String,
+}
+
+#[derive(Serialize, Debug)]
+pub struct Underline {
+    pub page: i64,
+    #[serde(flatten)]
+    pub word: Word,
 }
 
 #[derive(Serialize, Debug)]
@@ -92,6 +135,7 @@ pub struct OpenBook {
     pub pages_read: Vec<i64>,
     pub bookmarks: Vec<i64>,
     pub notes: Vec<Note>,
+    pub underlines: Vec<Underline>,
 }
 
 /// Where you are in a book, and how you like to view it.
@@ -107,7 +151,7 @@ pub struct Position {
 
 const BOOK_COLUMNS: &str = "SELECT id, path, size, title, author, kind, theme, page_count,
     current_page, scroll, zoom, two_page, last_opened_at,
-    (SELECT count(*) FROM pages_read WHERE book_id = books.id), cover IS NOT NULL FROM books";
+    (SELECT count(*) FROM pages_read WHERE book_id = books.id), cover IS NOT NULL, in_widget FROM books";
 
 fn book_from(row: &Row) -> rusqlite::Result<Book> {
     Ok(Book {
@@ -126,6 +170,7 @@ fn book_from(row: &Row) -> rusqlite::Result<Book> {
         last_opened_at: row.get(12)?,
         read_count: row.get(13)?,
         has_cover: row.get(14)?,
+        in_widget: row.get(15)?,
     })
 }
 
@@ -174,12 +219,19 @@ impl Db {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(text)?;
-        match version {
-            0 => conn.execute_batch(SCHEMA).map_err(text)?,
-            1 => {}
-            v => return Err(format!("the database was made by a newer version of the app (format {v})")),
+        let db = Self { conn };
+        let pending = usize::try_from(version)
+            .ok()
+            .and_then(|v| MIGRATIONS.get(v..))
+            .ok_or_else(|| format!("the database was made by a newer version of the app (format {version})"))?;
+        if version > 0 && !pending.is_empty() {
+            // Keep the library as it was before upgrading it.
+            db.backup(&path.with_extension(format!("v{version}.db")))?;
         }
-        Ok(Self { conn })
+        for step in pending {
+            db.conn.execute_batch(step).map_err(text)?;
+        }
+        Ok(db)
     }
 
     /// Writes a complete copy next to the target, then swaps it in, so a
@@ -280,11 +332,23 @@ impl Db {
             .map_err(text)?
             .collect::<rusqlite::Result<_>>()
             .map_err(text)?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT page, start_char, end_char, word FROM underlines WHERE book_id = ?1 ORDER BY page, start_char")
+            .map_err(text)?;
+        let underlines = stmt
+            .query_map([id], |r| {
+                Ok(Underline { page: r.get(0)?, word: Word { start: r.get(1)?, end: r.get(2)?, word: r.get(3)? } })
+            })
+            .map_err(text)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(text)?;
         Ok(OpenBook {
             book: self.book(id)?,
             pages_read: pages("pages_read")?,
             bookmarks: pages("bookmarks")?,
             notes,
+            underlines,
         })
     }
 
@@ -318,6 +382,16 @@ impl Db {
         )
     }
 
+    /// The books picked for the widget. With none, the widget decides by itself.
+    pub fn set_widget_books(&mut self, ids: &[i64]) -> Result<()> {
+        let tx = self.conn.transaction().map_err(text)?;
+        tx.execute("UPDATE books SET in_widget = 0", []).map_err(text)?;
+        for id in ids {
+            tx.execute("UPDATE books SET in_widget = 1 WHERE id = ?1", [id]).map_err(text)?;
+        }
+        tx.commit().map_err(text)
+    }
+
     pub fn set_cover(&self, id: i64, image: &[u8]) -> Result<()> {
         self.change("UPDATE books SET cover = ?2 WHERE id = ?1", params![id, image])
     }
@@ -341,6 +415,25 @@ impl Db {
                 )
             } else {
                 tx.execute("DELETE FROM pages_read WHERE book_id = ?1 AND page = ?2", params![id, page])
+            }
+            .map_err(text)?;
+        }
+        tx.commit().map_err(text)
+    }
+
+    pub fn set_underlines(&mut self, id: i64, page: i64, words: &[Word], on: bool) -> Result<()> {
+        let tx = self.conn.transaction().map_err(text)?;
+        for w in words {
+            if on {
+                tx.execute(
+                    "INSERT INTO underlines VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO NOTHING",
+                    params![id, page, w.start, w.end, w.word, now()],
+                )
+            } else {
+                tx.execute(
+                    "DELETE FROM underlines WHERE book_id = ?1 AND page = ?2 AND start_char = ?3",
+                    params![id, page, w.start],
+                )
             }
             .map_err(text)?;
         }
@@ -478,6 +571,69 @@ mod tests {
         let left: i64 = db.conn.query_row("SELECT count(*) FROM pages_read", [], |r| r.get(0)).unwrap();
         assert_eq!(left, 0);
         assert!(db.open_book(id).is_err());
+    }
+
+    #[test]
+    fn underlines_are_kept_and_erased() {
+        let dir = Folder::new("underlines");
+        let mut db = Db::open(&dir.file("library.db")).unwrap();
+        let id = db.import("a.pdf", "h", 1).unwrap().id;
+        let word = |start, end, w: &str| Word { start, end, word: w.into() };
+        let words = [word(0, 5, "every"), word(6, 10, "open")];
+        db.set_underlines(id, 3, &words, true).unwrap();
+        db.set_underlines(id, 3, &words, true).unwrap(); // harmless twice
+        db.set_underlines(id, 3, &words[..1], false).unwrap();
+        let kept = db.open_book(id).unwrap().underlines;
+        assert_eq!(kept.len(), 1);
+        assert_eq!((kept[0].page, &kept[0].word), (3, &words[1]));
+        db.remove(id).unwrap();
+        let left: i64 = db.conn.query_row("SELECT count(*) FROM underlines", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn upgrading_an_old_library_keeps_everything() {
+        let dir = Folder::new("upgrade");
+        let file = dir.file("library.db");
+        let old = Connection::open(&file).unwrap();
+        old.execute_batch(SCHEMA).unwrap();
+        old.execute_batch(
+            "INSERT INTO books (id, hash, path, size, title, added_at, current_page) VALUES (1, 'h', 'a.pdf', 1, 'A', 0, 42);
+             INSERT INTO pages_read VALUES (1, 41, 0); INSERT INTO notes VALUES (1, 41, 'nota', 0);",
+        )
+        .unwrap();
+        drop(old);
+        let mut db = Db::open(&file).unwrap();
+        db.set_underlines(1, 1, &[Word { start: 0, end: 1, word: "a".into() }], true).unwrap();
+        let open = db.open_book(1).unwrap();
+        assert_eq!((open.book.current_page, open.pages_read, open.notes[0].body.as_str()), (42, vec![41], "nota"));
+        // The copy is still in the old format, with the same content.
+        let copy = Connection::open(dir.file("library.v1.db")).unwrap();
+        let (version, page): (i64, i64) = copy
+            .query_row("SELECT (SELECT user_version FROM pragma_user_version), current_page FROM books", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!((version, page), (1, 42));
+    }
+
+    #[test]
+    fn several_books_keep_separate_progress() {
+        let dir = Folder::new("several");
+        let mut db = Db::open(&dir.file("library.db")).unwrap();
+        let ids: Vec<i64> = (1..=5).map(|n| db.import(&format!("{n}.pdf"), &format!("h{n}"), 1).unwrap().id).collect();
+        for (n, &id) in (1..).zip(&ids) {
+            db.save_position(id, &position(n * 10)).unwrap();
+            db.mark_read(id, &(1..=n).collect::<Vec<_>>(), true).unwrap();
+            db.save_note(id, 1, &format!("nota {n}")).unwrap();
+        }
+        for (n, &id) in (1..).zip(&ids) {
+            let open = db.open_book(id).unwrap();
+            assert_eq!((open.book.current_page, open.book.read_count), (n * 10, n));
+            assert_eq!(open.notes[0].body, format!("nota {n}"));
+        }
+        db.set_widget_books(&ids[..2]).unwrap();
+        db.set_widget_books(&ids[1..3]).unwrap(); // replaces the earlier choice
+        let chosen: Vec<bool> = ids.iter().map(|&id| db.book(id).unwrap().in_widget).collect();
+        assert_eq!(chosen, [false, true, true, false, false]);
     }
 
     #[test]

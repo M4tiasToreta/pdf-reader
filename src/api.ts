@@ -1,5 +1,6 @@
 // The typed boundary with the Rust side.
 import { invoke } from "@tauri-apps/api/core";
+import type { Word } from "./text.ts";
 import { toast } from "./ui.ts";
 
 export type Kind = "academic" | "fiction";
@@ -21,13 +22,18 @@ export interface Book {
   lastOpenedAt: number | null;
   readCount: number;
   hasCover: boolean;
+  inWidget: boolean;
 }
+
+/** What opens when Windows starts. */
+export interface Startup { widget: boolean; reader: boolean }
 
 export interface OpenBook {
   book: Book;
   pagesRead: number[];
   bookmarks: number[];
   notes: { page: number; body: string }[];
+  underlines: (Word & { page: number })[];
 }
 
 export interface Position { page: number; scroll: number; zoom: string; twoPage: boolean; theme: Theme }
@@ -59,8 +65,18 @@ export const api = {
   setDetails: (id: number, title: string, author: string) => invoke<void>("set_details", { id, title, author }),
   setKind: (id: number, kind: Kind) => invoke<void>("set_kind", { id, kind }),
   remove: (id: number) => invoke<void>("remove_book", { id }),
+  /** The book the app was asked to open when it started, if any. */
+  startupBook: () => invoke<number | null>("startup_book"),
+  showWidget: () => invoke<void>("show_widget"),
+  openInReader: (id: number | null) => invoke<void>("open_in_reader", { id }),
+  setWidgetBooks: (ids: number[]) => invoke<void>("set_widget_books", { ids }),
+  startup: () => invoke<Startup>("get_startup"),
+  setStartup: (startup: Startup) => invoke<void>("set_startup", { startup }),
+  fitWidget: (height: number) => invoke<void>("fit_widget", { height }),
+  saveWidgetPosition: () => invoke<void>("save_widget_position"),
   savePosition: (id: number, position: Position) => save("save_position", { id, position }),
   markRead: (id: number, pages: number[], read: boolean) => save("mark_read", { id, pages, read }),
   setBookmark: (id: number, page: number, on: boolean) => save("set_bookmark", { id, page, on }),
+  setUnderlines: (id: number, page: number, words: Word[], on: boolean) => save("set_underlines", { id, page, words, on }),
   saveNote: (id: number, page: number, body: string) => save("save_note", { id, page, body }),
 };
