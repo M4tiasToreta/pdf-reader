@@ -1,0 +1,81 @@
+// Pure helpers for page numbers and search. No DOM, so they can be tested directly.
+
+export interface TextItem { str: string; hasEOL: boolean }
+
+/** A page's text, and where each PDF.js text item starts in it. */
+export interface PageText { text: string; starts: number[] }
+
+export function pageText(items: TextItem[]): PageText {
+  let text = "";
+  const starts: number[] = [];
+  for (const item of items) {
+    starts.push(text.length);
+    text += item.str;
+    if (item.hasEOL) text += "\n";
+  }
+  return { text, starts };
+}
+
+/** Text simplified for matching, with each character's origin. */
+export interface Folded { text: string; from: number[]; to: number[] }
+
+/**
+ * Ignores case, accents, ligatures and line breaks, and rejoins words
+ * hyphenated across lines, so "definicao" finds "Defini-⏎ção".
+ */
+export function fold(source: string): Folded {
+  let text = "";
+  const from: number[] = [];
+  const to: number[] = [];
+  for (let i = 0; i < source.length; ) {
+    const char = String.fromCodePoint(source.codePointAt(i)!);
+    const next = i + char.length;
+    if (char === "-" && /^\n\p{Ll}/u.test(source.slice(next, next + 3))) {
+      i = next + 1;
+      continue;
+    }
+    let out = char.normalize("NFKD").replace(/[\p{M}\u00ad]/gu, "").toLowerCase();
+    if (/^\s+$/.test(out)) out = text.endsWith(" ") ? "" : " ";
+    for (let k = 0; k < out.length; k++) {
+      from.push(i);
+      to.push(next);
+    }
+    text += out;
+    i = next;
+  }
+  return { text, from, to };
+}
+
+export interface Match { start: number; end: number }
+
+/** Matches as offsets into the original, unfolded text. */
+export function findMatches(page: Folded, query: string): Match[] {
+  const needle = fold(query).text.trim();
+  const found: Match[] = [];
+  if (!needle) return found;
+  for (let at = page.text.indexOf(needle); at >= 0; at = page.text.indexOf(needle, at + needle.length)) {
+    found.push({ start: page.from[at], end: page.to[at + needle.length - 1] });
+  }
+  return found;
+}
+
+/** The pages shown together. In two-page view the cover stands alone, as in a printed book. */
+export function spread(page: number, twoPage: boolean, count: number): number[] {
+  const p = Math.min(Math.max(1, page), Math.max(1, count));
+  if (!twoPage || p === 1) return [p];
+  const left = p % 2 === 0 ? p : p - 1;
+  return left + 1 <= count ? [left, left + 1] : [left];
+}
+
+/**
+ * Turns what was typed into a page. The number printed in the book wins over
+ * the position in the file, since that is what citations and indexes use.
+ */
+export function parsePage(input: string, labels: string[] | null, count: number): number | null {
+  const typed = input.trim().toLowerCase();
+  if (!typed) return null;
+  const label = labels?.findIndex((l) => l.toLowerCase() === typed) ?? -1;
+  if (label >= 0) return label + 1;
+  const n = /^\d+$/.test(typed) ? Number(typed) : NaN;
+  return n >= 1 && n <= count ? n : null;
+}
