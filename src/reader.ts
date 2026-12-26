@@ -3,7 +3,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { TextLayer, type PDFDocumentProxy, type RenderTask } from "pdfjs-dist";
 import { api, type Book, type OpenBook, type Theme } from "./api.ts";
 import { loadPdf } from "./pdf.ts";
-import { findMatches, fold, pageText, parsePage, spread, type Folded, type Match, type PageText, type TextItem } from "./text.ts";
+import { findMatches, fold, pageText, parsePage, sectionEnds, spread, type Folded, type Match, type PageText, type TextItem } from "./text.ts";
 import { h, toast } from "./ui.ts";
 
 /** How long a page must stay in view, with the window focused, to count as read. */
@@ -51,7 +51,8 @@ export class Reader {
   #noteTimer = 0;
   #pendingNotes = new Map<number, string>();
   #lastFlip = 0;
-  #outline: { page: number; el: HTMLElement }[] = [];
+  #outline: { page: number; depth: number; end: number; el: HTMLElement; marks: HTMLElement }[] = [];
+  #chapter: HTMLElement | null = null;
   #stop = new AbortController();
   #ticker: number;
   #resize: ResizeObserver;
@@ -381,6 +382,7 @@ export class Reader {
     this.#drawStrip();
     this.#drawNotes();
     this.#markChapter();
+    this.#drawMarks();
   }
 
   /** The bar along the bottom: which parts of the book have been read. */
@@ -430,6 +432,7 @@ export class Reader {
     void api.setBookmark(this.#book.id, page, on);
     this.#sheet.querySelector(`[data-page="${page}"] .ribbon`)?.replaceWith(this.#ribbon(page));
     this.#drawNotes();
+    this.#drawMarks();
   }
 
   #editNote(page: number, body: string) {
@@ -473,26 +476,31 @@ export class Reader {
       panel.replaceChildren(h("p", { className: "muted" }, "This PDF has no table of contents."));
       return;
     }
-    const pending: { dest: unknown; el: HTMLElement; number: HTMLElement }[] = [];
+    const pending: { dest: unknown; depth: number; el: HTMLElement; marks: HTMLElement; number: HTMLElement }[] = [];
     const add = (items: typeof outline, depth: number) => {
       for (const item of items) {
         const number = h("span", { className: "muted" });
+        const marks = h("span", { className: "marks" });
         const el = h("button", { className: "entry chapter", style: `padding-left:${12 + depth * 14}px`, onClick: () => item.dest && this.#follow(item.dest) },
-          h("span", {}, item.title), number);
+          h("span", {}, item.title), marks, number);
         panel.append(el);
-        pending.push({ dest: item.dest, el, number });
+        pending.push({ dest: item.dest, depth, el, marks, number });
         add(item.items, depth + 1);
       }
     };
     add(outline, 0);
-    for (const { dest, el, number } of pending) {
+    const found: { page: number; depth: number; el: HTMLElement; marks: HTMLElement }[] = [];
+    for (const { dest, depth, el, marks, number } of pending) {
       if (this.#closed) return;
       const target = dest ? await this.#resolve(dest) : null;
       if (!target) continue;
       number.textContent = this.#label(target.page);
-      this.#outline.push({ page: target.page, el });
+      found.push({ page: target.page, depth, el, marks });
     }
+    const ends = sectionEnds(found, this.#doc.numPages);
+    this.#outline = found.map((entry, i) => ({ ...entry, end: ends[i] }));
     this.#markChapter();
+    this.#drawMarks();
   }
 
   #markChapter() {
@@ -504,7 +512,26 @@ export class Reader {
       if (page <= last && page >= best) { best = page; current = el; }
     }
     current?.classList.add("on");
-    current?.scrollIntoView({ block: "nearest" });
+    // Only follow along when the chapter changes, not each time a page is marked.
+    if (current !== this.#chapter) current?.scrollIntoView({ block: "nearest" });
+    this.#chapter = current;
+  }
+
+  /** Shows on each contents entry how much of it is read and whether it holds a bookmark. */
+  #drawMarks() {
+    const within = (pages: Set<number>, from: number, to: number) => {
+      let n = 0;
+      for (const p of pages) if (p >= from && p <= to) n++;
+      return n;
+    };
+    for (const { page, end, marks } of this.#outline) {
+      const total = end - page + 1;
+      const read = within(this.#read, page, end);
+      const bookmarks = within(this.#bookmarks, page, end);
+      marks.replaceChildren(
+        ...(bookmarks ? [h("i", { className: "flag", role: "img", title: `${bookmarks} bookmarked`, "aria-label": `${bookmarks} bookmarked` })] : []),
+        ...(read ? [h("span", { className: read === total ? "done" : "muted", title: `${read} of ${total} pages read` }, read === total ? "✓" : `${read}/${total}`)] : []));
+    }
   }
 
   // --- Search ---

@@ -16,7 +16,7 @@
 
 ### For academic books
 
-Table of contents, bookmarks, a note for each page, and a two-page view. Page numbers follow the ones printed in the book when the PDF includes them, and after following a reference you can jump straight back.
+Bookmarks, a note for each page, and a two-page view. The table of contents shows how much of each chapter you've read and where your bookmarks are. Page numbers follow the ones printed in the book when the PDF includes them, and after following a reference you can jump straight back.
 
 ![Reading a textbook with its table of contents](docs/academic.png)
 

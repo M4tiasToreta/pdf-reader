@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { findMatches, fold, pageText, parsePage, spread } from "./text.ts";
+import { findMatches, fold, pageText, parsePage, sectionEnds, spread } from "./text.ts";
 
 const find = (text: string, query: string) =>
   findMatches(fold(text), query).map((m) => text.slice(m.start, m.end));
@@ -37,6 +37,11 @@ test("two-page view keeps the cover alone and pairs the rest", () => {
   assert.deepEqual(spread(6, true, 6), [6]);
   assert.deepEqual(spread(3, false, 6), [3]);
   assert.deepEqual(spread(99, false, 6), [6]);
+});
+
+test("a chapter covers its sections and ends where the next one starts", () => {
+  const entries = [{ page: 1, depth: 0 }, { page: 3, depth: 1 }, { page: 5, depth: 1 }, { page: 9, depth: 0 }, { page: 9, depth: 0 }];
+  assert.deepEqual(sectionEnds(entries, 12), [8, 4, 8, 9, 12]);
 });
 
 test("printed page numbers win over file positions", () => {

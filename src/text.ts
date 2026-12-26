@@ -68,6 +68,17 @@ export function spread(page: number, twoPage: boolean, count: number): number[] 
 }
 
 /**
+ * The last page of each contents entry, given in reading order. A chapter runs
+ * until the next entry at its own level or above, so it includes its sections.
+ */
+export function sectionEnds(entries: { page: number; depth: number }[], count: number): number[] {
+  return entries.map(({ page, depth }, i) => {
+    const next = entries.slice(i + 1).find((e) => e.depth <= depth);
+    return Math.max(page, next ? next.page - 1 : count);
+  });
+}
+
+/**
  * Turns what was typed into a page. The number printed in the book wins over
  * the position in the file, since that is what citations and indexes use.
  */

@@ -82,7 +82,10 @@ aside { display: none; width: 290px; flex: none; border-right: 1px solid var(--l
 .entry:hover { background: var(--bg); }
 .entry.on { background: var(--bg); color: var(--accent); }
 .entry > span { white-space: pre-line; }
-.chapter { grid-template-columns: 1fr auto; gap: 10px; }
+.chapter { grid-template-columns: 1fr auto auto; gap: 10px; }
+.marks { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 400; }
+.marks .done { color: var(--accent); font-weight: 700; }
+.flag { width: 9px; height: 13px; background: var(--mark); clip-path: polygon(0 0, 100% 0, 100% 100%, 50% 74%, 0 100%); }
 .chapter.on { font-weight: 600; }
 mark { background: #ffd866; color: #222; }
 
